@@ -5,7 +5,9 @@ import time
 import random
 import google.generativeai as genai
 import streamlit as st
-from typing import List, Dict, Any
+from groq import Groq
+from mistralai.client import Mistral
+from typing import List, Dict, Any, Optional
 
 # Mock Data for Fallback
 MOCK_NEWS = [
@@ -101,22 +103,33 @@ MOCK_ANALYSIS = {
 
 def configure_genai():
     """Configures the Gemini API client."""
-    # Prioritize environment variable
-    api_key = os.environ.get("GOOGLE_API_KEY")
-    
-    if not api_key:
-        try:
-            if "GOOGLE_API_KEY" in st.secrets:
-                api_key = st.secrets["GOOGLE_API_KEY"]
-        except FileNotFoundError:
-            pass # No secrets file found
-        except Exception:
-            pass
-    
+    api_key = os.environ.get("GOOGLE_API_KEY") or st.secrets.get("GOOGLE_API_KEY")
     if api_key:
         genai.configure(api_key=api_key)
         return True
     return False
+
+def configure_genai():
+    """Configures the Gemini API client."""
+    api_key = os.environ.get("GOOGLE_API_KEY") or st.secrets.get("GOOGLE_API_KEY")
+    if api_key:
+        genai.configure(api_key=api_key)
+        return True
+    return False
+
+def configure_groq():
+    """Configures the Groq client."""
+    api_key = os.environ.get("GROQ_API_KEY") or st.secrets.get("GROQ_API_KEY")
+    if api_key:
+        return Groq(api_key=api_key)
+    return None
+
+def configure_mistral():
+    """Configures the Mistral client."""
+    api_key = os.environ.get("MISTRAL_API_KEY") or st.secrets.get("MISTRAL_API_KEY")
+    if api_key:
+        return Mistral(api_key=api_key)
+    return None
 
 from utils import news_scraper
 
@@ -137,22 +150,10 @@ def fetch_news(topic: str) -> List[Dict[str, str]]:
 
 import yfinance as yf
 
-def analyze_news(selected_news: List[Dict[str, str]]) -> Dict[str, Any]:
+def analyze_news(selected_news: List[Dict[str, str]], provider: str = "Google Gemini") -> Dict[str, Any]:
     """
-    Analyzes the selected news using Gemini to produce a structured report.
-    Scrapes the full content of selected articles before sending to LLM.
-    Fetches real-time prices for recommended stocks using yfinance.
+    Analyzes the selected news using the chosen provider to produce a structured report.
     """
-    if not configure_genai():
-        # If configuration fails, we can either raise an error or return mock data.
-        # The user requested explicit error handling, so let's raise an exception if API key is missing.
-        # However, configure_genai returns False if no key. Let's check key explicitly or let the caller handle it.
-        # But for now, let's stick to the plan: if configure_genai fails, it means no key.
-        raise ValueError("Google API Key not found. Please check your .env file.")
-
-    # Use gemini-2.5-flash as requested
-    model = genai.GenerativeModel('gemini-2.5-flash')
-    
     # Scrape full text for selected articles
     articles_content = []
     for item in selected_news:
@@ -167,15 +168,11 @@ def analyze_news(selected_news: List[Dict[str, str]]) -> Dict[str, Any]:
             print(f"Scraping {url}...")
             content = news_scraper.scrape_article(url)
             if content:
-                # Limit content length but ensure we send enough
                 content_block += f"\nFull Content: {content[:10000]}" 
         
         articles_content.append(content_block)
 
     news_text = "\n\n---\n\n".join(articles_content)
-    
-    # Log character count
-    print(f"Sending {len(news_text)} characters of context to Gemini...")
     
     prompt = f"""
     Analyze the following financial news articles and provide a detailed market assessment.
@@ -195,23 +192,49 @@ def analyze_news(selected_news: List[Dict[str, str]]) -> Dict[str, Any]:
         ],
         "recommendations": [
             {{
-                "ticker": "Stock Ticker",
+                "ticker": "Valid Yahoo Finance Ticker (e.g., AAPL, TSLA, or SUZLON.NS for Indian stocks)",
                 "company_name": "Company Name",
                 "reasoning": "Brief reasoning based on news.",
                 "action": "BUY" | "SELL" | "WATCH" | "AVOID",
                 "price": "Estimated Current Price",
-                "short_term_plan": "Specific short-term action (e.g., Buy on dip, Sell calls)",
-                "long_term_plan": "Specific long-term strategy (e.g., Hold for 5 years, Exit on bounce)"
+                "short_term_plan": "Specific short-term action",
+                "long_term_plan": "Specific long-term strategy"
             }}
         ]
     }}
-    Provide exactly 5 recommendations.
+    Provide exactly 5 recommendations. Ensure tickers match Yahoo Finance format (suffixes like .NS for NSE or .BO for BSE if news is about Indian companies).
     """
     
-    response = model.generate_content(prompt, generation_config={"response_mime_type": "application/json"})
+    text = ""
+    if provider == "Google Gemini":
+        if not configure_genai():
+            raise ValueError("Google API Key not found.")
+        model = genai.GenerativeModel('gemini-2.5-flash')
+        response = model.generate_content(prompt, generation_config={"response_mime_type": "application/json"})
+        text = response.text
+    elif provider == "Groq (Llama 3)":
+        client = configure_groq()
+        if not client:
+            raise ValueError("Groq API Key not found.")
+        response = client.chat.completions.create(
+            model="llama-3.3-70b-versatile",
+            messages=[{"role": "user", "content": prompt}],
+            response_format={"type": "json_object"}
+        )
+        text = response.choices[0].message.content
+    elif provider == "Mistral Large":
+        client = configure_mistral()
+        if not client:
+            raise ValueError("Mistral API Key not found.")
+        response = client.chat.complete(
+            model="mistral-large-latest",
+            messages=[{"role": "user", "content": prompt}],
+            response_format={"type": "json_object"}
+        )
+        text = response.choices[0].message.content
     
-    text = response.text
     # Clean up json markdown if present
+    text = text.strip()
     if text.startswith("```json"):
         text = text[7:-3]
     elif text.startswith("```"):
@@ -219,112 +242,143 @@ def analyze_news(selected_news: List[Dict[str, str]]) -> Dict[str, Any]:
         
     analysis_data = json.loads(text)
     
+    # Hallucination Check Logic
+    analysis_data["hallucination_report"] = get_hallucination_score(news_text, text)
+    
     # Post-processing: Fetch Real-Time Prices
     if "recommendations" in analysis_data:
-        print("Fetching real-time prices...")
         for rec in analysis_data["recommendations"]:
             ticker = rec.get("ticker")
             if ticker:
                 try:
-                    # Use fast_info for latest price
                     stock = yf.Ticker(ticker)
-                    # fast_info is generally faster than history
-                    # 'last_price' might be available, or 'regularMarketPrice' depending on yfinance version
-                    # Let's try fast_info first, then history
                     price = None
                     if hasattr(stock, 'fast_info'):
                          price = stock.fast_info.get('last_price')
-                    
                     if price is None:
-                        # Fallback to history
                         hist = stock.history(period="1d")
                         if not hist.empty:
                             price = hist['Close'].iloc[-1]
-                            
                     if price:
                         rec["price"] = f"{price:.2f}"
-                        print(f"Updated price for {ticker}: {price:.2f}")
-                    else:
-                        rec["price"] = f"{rec.get('price')} (Approx)"
-                        
-                except Exception as e:
-                    print(f"Could not fetch price for {ticker}: {e}")
+                except Exception:
                     rec["price"] = f"{rec.get('price')} (Approx)"
 
     return analysis_data
 
-def chat_with_analyst(user_query: str, context_data: Dict[str, Any], chat_history: List[Dict[str, str]]) -> str:
+def get_hallucination_score(ground_truth: str, generated_content: str) -> Dict[str, Any]:
+    """
+    Uses a separate LLM call (Gemini 1.5 Pro) to evaluate the generated response for hallucinations.
+    """
+    if not configure_genai():
+        return {"score": 0, "critique": "Evaluator not configured."}
+    
+    # Use the stable project-standard model (2.5-flash) for evaluation
+    evaluator = genai.GenerativeModel('gemini-2.5-flash')
+    
+    prompt = f"""
+    You are an AI Safety Auditor. Your task is to compare the GENERATED ANALYSIS against the GROUND TRUTH news content and identify any hallucinations or factual errors.
+    
+    GROUND TRUTH NEWS:
+    {ground_truth}
+    
+    GENERATED CONTENT:
+    {generated_content}
+    
+    Evaluate the analysis based on:
+    1. Factual consistency (Does the analysis reflect what is actually in the news?).
+    2. Numerical Consistency (Check if prices, percentages, or dates match the source text).
+    3. Entity Matching (Are mentions of companies or tickers accurate to the source?).
+    4. Answer Relevance (How well does the analysis summarize the specific news provided?).
+    
+    Output a JSON object:
+    {{
+        "hallucination_score": 0-100, (0 means no hallucination, 100 means complete fabrication)
+        "numerical_accuracy": 0-100, (100 means all numbers match source)
+        "entity_precision": 0-100, (100 means all companies/tickers are correct)
+        "relevance_score": 0-100, (100 means highly relevant to news)
+        "findings": ["List of specific errors, numerical mismatches, or fabrications"],
+        "verdict": "A one-sentence summary of reliability."
+    }}
+    """
+    
+    try:
+        response = evaluator.generate_content(prompt, generation_config={"response_mime_type": "application/json"})
+        return json.loads(response.text)
+    except Exception as e:
+        print(f"Hallucination check failed: {e}")
+        return {"hallucination_score": -1, "verdict": "Error running check."}
+
+def chat_with_analyst(user_query: str, context_data: Dict[str, Any], chat_history: List[Dict[str, str]], provider: str = "Google Gemini") -> str:
     """
     Generates a response to a user's question based on the analysis context and chat history.
-    Includes retry logic and enhanced prompt engineering.
+    Uses the specified provider for generating the response.
     """
-    print(f"Chat Request: {user_query}")
+    print(f"Chat Request [{provider}]: {user_query}")
     
-    if not configure_genai():
-        return "⚠️ Error: API Key not found. Please check your configuration."
-
     # Retry configuration
     max_retries = 3
     base_delay = 1
 
+    # Logic to select the model based on provider
     for attempt in range(max_retries):
         try:
-            model = genai.GenerativeModel('gemini-2.5-flash')
-            
-            # Construct Context String
+            answer = ""
+            # Prepare Prompts (Logic same for all models)
             summary_text = "\n".join(context_data.get("summary", [])) if isinstance(context_data.get("summary"), list) else context_data.get("summary", "")
-            
             recs_text = ""
             for rec in context_data.get("recommendations", []):
                 recs_text += f"- {rec.get('ticker')}: {rec.get('action')} at {rec.get('price')}. Reasoning: {rec.get('reasoning')}\n"
-                
-            # Enhanced System Prompt
+            
             system_prompt = f"""
             You are a Senior Financial Analyst assisting a user with market research.
-            
-            ### INSTRUCTIONS
-            1. Use the provided 'MARKET ANALYSIS CONTEXT' (Executive Summary and Recommendations) as your primary ground truth.
-            2. If the user asks for definitions, broader market concepts, or general financial advice, use your internal knowledge to expand on the answer.
-            3. If the user asks about a stock NOT in the context, clearly state that it was not part of the current analysis, but provide general known info about it.
-            4. Be professional, concise, and data-driven.
+            Use the provided 'MARKET ANALYSIS CONTEXT' as your primary ground truth.
             
             ### MARKET ANALYSIS CONTEXT
-            **Executive Summary:**
             {summary_text}
             
-            **Stock Recommendations:**
+            Stock Recommendations:
             {recs_text}
             """
             
-            # Construct Chat History
             history_prompt = "### CONVERSATION HISTORY\n"
-            for msg in chat_history[-5:]: # Keep last 5 messages
+            for msg in chat_history[-5:]:
                 role = "User" if msg["role"] == "user" else "Analyst"
                 history_prompt += f"{role}: {msg['content']}\n"
                 
-            final_prompt = f"""
-            {system_prompt}
+            final_prompt = f"{system_prompt}\n\n{history_prompt}\n\nUser: {user_query}\nAnalyst:"
+
+            if provider == "Google Gemini":
+                if not configure_genai(): raise ValueError("Gemini Key Missing")
+                model = genai.GenerativeModel('gemini-2.5-flash')
+                response = model.generate_content(final_prompt)
+                answer = response.text.strip()
             
-            {history_prompt}
+            elif provider == "Groq (Llama 3)":
+                client = configure_groq()
+                if not client: raise ValueError("Groq Key Missing")
+                response = client.chat.completions.create(
+                    model="llama-3.3-70b-versatile",
+                    messages=[{"role": "user", "content": final_prompt}]
+                )
+                answer = response.choices[0].message.content
             
-            ### USER QUERY
-            User: {user_query}
-            Analyst:
-            """
-            
-            response = model.generate_content(final_prompt)
-            answer = response.text.strip()
-            
-            print(f"Chat Response Length: {len(answer)}")
+            elif provider == "Mistral Large":
+                client = configure_mistral()
+                if not client: raise ValueError("Mistral Key Missing")
+                response = client.chat.complete(
+                    model="mistral-large-latest",
+                    messages=[{"role": "user", "content": final_prompt}]
+                )
+                answer = response.choices[0].message.content
+
             return answer
 
         except Exception as e:
-            print(f"Chat Error (Attempt {attempt + 1}/{max_retries}): {e}")
+            print(f"Chat Error ({provider}) Attempt {attempt + 1}: {e}")
             if attempt < max_retries - 1:
-                sleep_time = base_delay * (2 ** attempt) + random.uniform(0, 1)
-                print(f"Retrying in {sleep_time:.2f} seconds...")
-                time.sleep(sleep_time)
+                time.sleep(base_delay * (2 ** attempt))
             else:
-                return "⚠️ I encountered an error while processing your request. Please try again later."
-    
+                return f"⚠️ Error with {provider}: Please try again later."
+
     return "⚠️ Service unavailable after multiple attempts."
