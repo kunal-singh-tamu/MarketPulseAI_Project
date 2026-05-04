@@ -104,6 +104,16 @@ if 'step' not in st.session_state:
 if 'current_topic' not in st.session_state:
     st.session_state.current_topic = None
 
+# Persistence for Multiple Models
+if 'model_states' not in st.session_state:
+    st.session_state.model_states = {
+        "Google Gemini": {"analysis": None, "chat": []},
+        "Groq (Llama 3)": {"analysis": None, "chat": []},
+        "Mistral Large": {"analysis": None, "chat": []}
+    }
+if 'active_model' not in st.session_state:
+    st.session_state.active_model = "Google Gemini"
+
 def main():
     st.sidebar.title("MarketPulseAI 📈")
     st.sidebar.markdown("---")
@@ -111,8 +121,19 @@ def main():
     # Navigation
     view = st.sidebar.radio("Navigation", ["Dashboard", "Portfolio"])
     
-    st.sidebar.markdown("---")
-    st.sidebar.info("Powered by Gemini 2.5 Flash")
+    # Model Selection for Analysis
+    if view == "Dashboard" and st.session_state.step == 3:
+        st.sidebar.markdown("---")
+        st.sidebar.subheader("🤖 Analysis Engine")
+        st.session_state.active_model = st.sidebar.radio(
+            "Switch Model Perspective",
+            list(st.session_state.model_states.keys()),
+            index=list(st.session_state.model_states.keys()).index(st.session_state.active_model)
+        )
+        st.sidebar.info(f"Viewing: {st.session_state.active_model}")
+    else:
+        st.sidebar.markdown("---")
+        st.sidebar.info("Powered by Gemini 2.5 Flash")
     
     if view == "Dashboard":
         if st.session_state.step == 1:

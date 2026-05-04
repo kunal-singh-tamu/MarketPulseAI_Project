@@ -9,3 +9,6 @@ trafilatura
 beautifulsoup4
 yfinance
 supabase
+python-dateutil
+groq
+mistralai
